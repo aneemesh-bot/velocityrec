@@ -1,0 +1,23 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - "alerts.yml"
+
+scrape_configs:
+  - job_name: "velocityrec-serving-1"
+    static_configs:
+      - targets: ["serving-1:8080"]
+        labels:
+          instance: "serving-1"
+
+  - job_name: "velocityrec-serving-2"
+    static_configs:
+      - targets: ["serving-2:8080"]
+        labels:
+          instance: "serving-2"
+
+  - job_name: "nginx"
+    static_configs:
+      - targets: ["nginx:80"]

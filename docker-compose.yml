@@ -1,0 +1,210 @@
+version: "3.8"
+
+services:
+  # --- Infrastructure ---
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: velocityrec-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc localhost 2181 | grep imok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: velocityrec-kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: velocityrec-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  # --- Phase 1: Streaming ---
+  streaming:
+    build: ./streaming
+    container_name: velocityrec-streaming
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+
+  # --- Phase 1: Feature Store Setup ---
+  feature-store:
+    build: ./feature_store
+    container_name: velocityrec-feature-store
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+
+  # --- Phase 2: Model Training ---
+  model-trainer:
+    build: ./model
+    container_name: velocityrec-model-trainer
+    volumes:
+      - model-artifacts:/app/artifacts
+    environment:
+      ARTIFACT_DIR: /app/artifacts
+
+  # --- Phase 3: Go Serving (HA pair behind Nginx) ---
+  serving-1:
+    build: ./serving
+    container_name: velocityrec-serving-1
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_ADDR: redis:6379
+      ONNX_MODEL_PATH: /app/model/two_tower_quantized.onnx
+      PRODUCTS_PATH: /app/model/products.json
+      PORT: "8080"
+      ONNX_LIB_PATH: /usr/lib/libonnxruntime.so
+    volumes:
+      - model-artifacts:/app/model:ro
+    ports:
+      - "8081:8080"
+
+  serving-2:
+    build: ./serving
+    container_name: velocityrec-serving-2
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_ADDR: redis:6379
+      ONNX_MODEL_PATH: /app/model/two_tower_quantized.onnx
+      PRODUCTS_PATH: /app/model/products.json
+      PORT: "8080"
+      ONNX_LIB_PATH: /usr/lib/libonnxruntime.so
+    volumes:
+      - model-artifacts:/app/model:ro
+    ports:
+      - "8082:8080"
+
+  # --- Phase 3: Load Balancer ---
+  nginx:
+    image: nginx:alpine
+    container_name: velocityrec-nginx
+    depends_on:
+      - serving-1
+      - serving-2
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+
+  # --- Phase 4: Monitoring ---
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    container_name: velocityrec-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+
+  grafana:
+    image: grafana/grafana:10.2.0
+    container_name: velocityrec-grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+
+  # --- Phase 4: Airflow ---
+  airflow-init:
+    build: ./airflow
+    container_name: velocityrec-airflow-init
+    entrypoint: /bin/bash
+    command: >
+      -c "airflow db init &&
+          airflow users create
+            --username admin --password admin
+            --firstname Admin --lastname User
+            --role Admin --email admin@example.com || true"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    volumes:
+      - airflow-db:/opt/airflow
+
+  airflow-webserver:
+    build: ./airflow
+    container_name: velocityrec-airflow-webserver
+    command: airflow webserver --port 8080
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    ports:
+      - "8083:8080"
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - airflow-db:/opt/airflow
+
+  airflow-scheduler:
+    build: ./airflow
+    container_name: velocityrec-airflow-scheduler
+    command: airflow scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - airflow-db:/opt/airflow
+
+volumes:
+  model-artifacts:
+  airflow-db:
